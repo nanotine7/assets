@@ -268,6 +268,14 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
             padding: 10px 14px; background: var(--red-bg);
             color: var(--red); border-radius: 8px; font-size: 13px;
         }
+        #save-alert {
+            display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 9998;
+            background: #B91C1C; color: #fff; padding: 14px 16px; text-align: center;
+            font-size: 15px; line-height: 1.6; box-shadow: 0 -4px 16px rgba(0,0,0,.3);
+        }
+        #save-alert .btn { margin: 8px 4px 0; background: #fff; color: #B91C1C; }
+        body.unsaved { padding-bottom: 170px; }
+
         .https-notice {
             display: none; margin-top: 12px;
             padding: 10px 14px; background: var(--amber-bg);
@@ -353,6 +361,17 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
     <div class="b-body">
         <div class="b-title" id="b-title"></div>
         <div class="b-sub"   id="b-sub"></div>
+    </div>
+</div>
+
+<!-- 儲存失敗警示：成功存檔前不會消失 -->
+<div id="save-alert" role="alert">
+    <strong>⚠️ 最新的盤點記錄沒有存進這台裝置！</strong><br>
+    請立即匯出，匯出完成前不要關閉程式。
+    <div>
+        <button class="btn btn-sm" onclick="exportExcel()">⬇️ 匯出 Excel</button>
+        <button class="btn btn-sm" onclick="exportCSV()">⬇️ 匯出 CSV</button>
+        <button class="btn btn-sm" onclick="saveState()">🔄 重試儲存</button>
     </div>
 </div>
 
@@ -520,64 +539,172 @@ let camCaptureArmed = true;  // 自動辨識：相機持續比對，不需按按
    page reloads / closing the browser so a multi-day
    audit doesn't lose yesterday's scans.
 ══════════════════════════════════════════════════ */
-const STORAGE_KEY = 'assetAuditState_v1';
+const OLD_KEY     = 'assetAuditState_v1';      // 舊版格式，開啟時自動轉換
+const STORAGE_KEY = 'assetAuditState_v2';      // 清單（只在匯入或換欄位時寫入）
+const LOG_PREFIX  = STORAGE_KEY + ':log:';     // 掃描記錄，每 LOG_CHUNK 筆一段
+const LOG_CHUNK   = 50;
 
+let sessionId  = '';      // 避免讀到前一次盤點留下的記錄
+let listSaved  = false;   // 清單是否已存入
+let savedCount = 0;       // 已存入的掃描筆數
+
+const KIND = e => e.found ? (e.dup ? 1 : 0) : 2;   // 0 正確、1 重複、2 未找到
+
+function removeSavedLogs()
+{
+    Object.keys(localStorage)
+        .filter(k => k.startsWith(LOG_PREFIX))
+        .forEach(k => localStorage.removeItem(k));
+}
+
+/* 新清單、換欄位或清空記錄：重新開始一份存檔 */
+function saveNewSession()
+{
+    sessionId  = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    listSaved  = false;
+    savedCount = 0;
+    clearSavedState();
+    return saveState();
+}
+
+/* 只寫入還沒存的部分，筆數再多也不必整份重存。
+   失敗時 savedCount 不前進，下次掃描會自動補存。 */
 function saveState()
 {
     try
     {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify({
-            rawRows, csvHdr, barcodeCol,
-            scanLog: scanLog.map(e => ({ ...e, time: e.time.toISOString() })),
-            stats, matched: Array.from(matchedSet),
-            savedAt: new Date().toISOString()
-        }));
+        if (!listSaved)
+        {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify({ s: sessionId, rawRows, barcodeCol }));
+            listSaved = true;
+        }
+        while (savedCount < scanLog.length)
+        {
+            const n     = Math.floor(savedCount / LOG_CHUNK);
+            const part  = scanLog.slice(n * LOG_CHUNK, (n + 1) * LOG_CHUNK);
+            localStorage.setItem(LOG_PREFIX + n, JSON.stringify({
+                s: sessionId, e: part.map(e => [e.code, e.time.getTime(), KIND(e)])
+            }));
+            savedCount = n * LOG_CHUNK + part.length;
+        }
+        setSaveAlert(false);
         const el = document.getElementById('save-status');
         if (el) el.textContent = '💾 已自動儲存於本機（' + new Date().toLocaleTimeString('zh-TW') + '）';
+        return true;
     }
-    catch (e) { console.warn('儲存失敗：', e); }
+    catch (e)
+    {
+        console.warn('儲存失敗：', e);
+        setSaveAlert(true);
+        return false;
+    }
+}
+
+function setSaveAlert(on)
+{
+    document.getElementById('save-alert').style.display = on ? 'block' : 'none';
+    document.body.classList.toggle('unsaved', on);
+    if (on) document.getElementById('save-status').textContent = '⚠️ 尚未儲存，請立即匯出';
+}
+
+// 還有記錄沒存好時，關閉前再提醒一次（部分手機不支援）
+window.addEventListener('beforeunload', e =>
+{
+    if (document.body.classList.contains('unsaved')) { e.preventDefault(); e.returnValue = ''; }
+});
+
+/* 讀出存檔；沒有存檔時回傳 null */
+function readSaved()
+{
+    const list = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+    if (list && Array.isArray(list.rawRows) && list.rawRows.length > 1)
+    {
+        const log = [];
+        for (let n = 0; ; n++)
+        {
+            const part = JSON.parse(localStorage.getItem(LOG_PREFIX + n) || 'null');
+            if (!part || part.s !== list.s) break;
+            log.push(...part.e);
+            if (part.e.length < LOG_CHUNK) break;
+        }
+        return { rawRows: list.rawRows, barcodeCol: list.barcodeCol || 0, log, session: list.s };
+    }
+    const old = JSON.parse(localStorage.getItem(OLD_KEY) || 'null');
+    if (old && Array.isArray(old.rawRows) && old.rawRows.length > 1)
+    {
+        const log = (old.scanLog || []).slice().reverse()      // 舊版是新的在前
+            .map(e => [e.code, new Date(e.time).getTime(), KIND(e)]);
+        return { rawRows: old.rawRows, barcodeCol: old.barcodeCol || 0, log, session: null };
+    }
+    return null;
 }
 
 function restoreState()
 {
-    let raw;
-    try { raw = localStorage.getItem(STORAGE_KEY); } catch (e) { return false; }
-    if (!raw) return false;
-
     let data;
-    try { data = JSON.parse(raw); } catch (e) { return false; }
-    if (!data || !Array.isArray(data.rawRows) || data.rawRows.length < 2) return false;
+    try { data = readSaved(); } catch (e) { return false; }
+    if (!data) return false;
 
-    const n = (data.scanLog || []).length;
     const ok = confirm(
-        `偵測到上次未完成的盤點紀錄（清單 ${data.rawRows.length - 1} 筆、已掃描 ${n} 筆），要繼續上次的進度嗎？\n\n` +
+        `偵測到上次未完成的盤點紀錄（清單 ${data.rawRows.length - 1} 筆、已掃描 ${data.log.length} 筆），要繼續上次的進度嗎？\n\n` +
         `按「確定」繼續上次進度，按「取消」清除並重新開始。`
     );
     if (!ok) { clearSavedState(); return false; }
 
     rawRows    = data.rawRows;
-    csvHdr     = data.csvHdr;
-    barcodeCol = data.barcodeCol || 0;
+    csvHdr     = rawRows[0];
+    barcodeCol = data.barcodeCol;
 
-    const sel = document.getElementById('col-select');
-    sel.innerHTML = csvHdr.map((h, i) => `<option value="${i}">${h}</option>`).join('');
-    sel.value = barcodeCol;
-    document.getElementById('col-selector').style.display = 'flex';
-
+    fillColumnSelect();
     buildAssetMap();
-
-    scanLog    = (data.scanLog || []).map(e => ({ ...e, time: new Date(e.time) }));
-    stats      = data.stats || { total: 0, ok: 0, miss: 0 };
-    matchedSet = new Set(data.matched || []);
-
+    resetLog();
+    for (const [code, time, kind] of data.log)
+    {
+        addToLog({ time: new Date(time), code, found: kind !== 2, dup: kind === 1,
+                   info: assetMap.get(code) || null });
+    }
     renderStats();
     renderHistory();
+
+    if (data.session)
+    {
+        sessionId = data.session; listSaved = true; savedCount = scanLog.length;
+    }
+    else   // 舊版存檔 → 轉成新格式；萬一存不下就把舊檔放回去
+    {
+        const raw = localStorage.getItem(OLD_KEY);
+        if (!saveNewSession()) { try { clearSavedState(); localStorage.setItem(OLD_KEY, raw); } catch (e) {} listSaved = false; savedCount = 0; }
+    }
     return true;
 }
 
 function clearSavedState()
 {
-    try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+    try { removeSavedLogs(); localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(OLD_KEY); } catch (e) {}
+}
+
+function resetLog()
+{
+    scanLog = []; stats = { total: 0, ok: 0, miss: 0 }; matchedSet.clear();
+}
+
+/* 掃描記錄依時間先後排列（舊的在前） */
+function addToLog(entry)
+{
+    scanLog.push(entry);
+    stats.total++;
+    if (!entry.found)    stats.miss++;
+    else if (!entry.dup) { stats.ok++; matchedSet.add(entry.code); }
+}
+
+const escHTML = v => String(v).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+
+function fillColumnSelect()
+{
+    const sel = document.getElementById('col-select');
+    sel.innerHTML = csvHdr.map((h, i) => `<option value="${i}">${escHTML(h)}</option>`).join('');
+    sel.value = barcodeCol;
+    document.getElementById('col-selector').style.display = 'flex';
 }
 
 function resetAll()
@@ -586,7 +713,8 @@ function resetAll()
     clearSavedState();
     rawRows = []; csvHdr = []; barcodeCol = 0;
     assetMap.clear();
-    scanLog = []; stats = { total: 0, ok: 0, miss: 0 }; matchedSet.clear();
+    resetLog();
+    listSaved = false; savedCount = 0; setSaveAlert(false);
     document.getElementById('col-selector').style.display = 'none';
     document.getElementById('save-status').textContent = '';
     setPill('idle', '尚未載入清單');
@@ -648,23 +776,15 @@ function loadRows(rows)
 
     csvHdr = rawRows[0];
 
-    // Populate column selector dropdown
-    const sel = document.getElementById('col-select');
-    sel.innerHTML = csvHdr.map((h, i) =>
-        `<option value="${i}">${h}</option>`
-    ).join('');
-    document.getElementById('col-selector').style.display = 'flex';
-
     // Default: first column
     barcodeCol = 0;
+    fillColumnSelect();
     // Loading a (new) list starts a fresh audit session
-    scanLog = [];
-    stats   = { total: 0, ok: 0, miss: 0 };
-    matchedSet.clear();
+    resetLog();
     buildAssetMap();
     renderStats();
     renderHistory();
-    saveState();
+    saveNewSession();
 }
 
 function buildAssetMap()
@@ -687,12 +807,10 @@ function applyColSel()
     barcodeCol = parseInt(document.getElementById('col-select').value);
     buildAssetMap();
     // Reset log when column changes to avoid confusion
-    scanLog = [];
-    stats   = { total: 0, ok: 0, miss: 0 };
-    matchedSet.clear();
+    resetLog();
     renderStats();
     renderHistory();
-    saveState();
+    saveNewSession();
 }
 
 /* ══════════════════════════════════════════════════
@@ -1111,13 +1229,10 @@ function processCode(code, fromCamera)
 
     const found = assetMap.has(code);
     const info  = assetMap.get(code) || null;
-    const dup   = scanLog.some(e => e.code === code && e.found);
+    const dup   = matchedSet.has(code);
+    const entry = { time: new Date(), code, found, info, dup };
 
-    scanLog.unshift({ time: new Date(), code, found, info, dup });
-
-    stats.total++;
-    if (found && !dup) { stats.ok++; matchedSet.add(code); }
-    else if (!found)   stats.miss++;
+    addToLog(entry);
     renderStats();
 
     if (dup)
@@ -1143,7 +1258,7 @@ function processCode(code, fromCamera)
         playFeedback('miss');
     }
 
-    renderHistory();
+    if (found && !dup) addHistoryRow(entry);
     saveState();
     if (!fromCamera) clearInput();
 }
@@ -1244,48 +1359,66 @@ function matchedEntries()
     return scanLog.filter(e => e.found && !e.dup);
 }
 
+// 畫面只列最新 HIST_MAX 筆，上千筆時仍順暢；匯出一律包含全部記錄。
+const HIST_MAX = 100;
+const extraHeaders = () => csvHdr.filter((_, i) => i !== barcodeCol).slice(0, 2);
+
+function historyRowHTML(e, extraHdr)
+{
+    const t = e.time.toLocaleTimeString('zh-TW',
+        { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const extra = extraHdr
+        .map(h => `<td>${escHTML(e.info ? (e.info[h] || '—') : '—')}</td>`)
+        .join('');
+    return `<tr>
+            <td class="td-time">${t}</td>
+            <td class="td-code">${escHTML(e.code)}</td>
+            ${extra}
+            <td><span class="badge ok">✓ 正確</span></td>
+        </tr>`;
+}
+
 function renderHistory()
 {
-    const area    = document.getElementById('hist-area');
-    const entries = matchedEntries();
-
-    if (entries.length === 0)
+    const area   = document.getElementById('hist-area');
+    const latest = [];
+    for (let i = scanLog.length - 1; i >= 0 && latest.length < HIST_MAX; i--)
+    {
+        if (scanLog[i].found && !scanLog[i].dup) latest.push(scanLog[i]);
+    }
+    if (latest.length === 0)
     {
         area.innerHTML = '<div class="empty-msg">尚無已核對成功的記錄</div>';
         return;
     }
 
-    // Show up to 2 columns that are NOT the barcode column
-    const extraHdr = csvHdr.filter((_, i) => i !== barcodeCol).slice(0, 2);
-
-    let html = `<table>
+    const extraHdr = extraHeaders();   // up to 2 columns that are NOT the barcode column
+    area.innerHTML = `<p class="hint-txt" id="hist-note" style="padding:0 16px;"></p>
+        <table>
         <thead><tr>
             <th>時間</th>
-            <th>${csvHdr[barcodeCol]}</th>
-            ${extraHdr.map(h => `<th>${h}</th>`).join('')}
+            <th>${escHTML(csvHdr[barcodeCol])}</th>
+            ${extraHdr.map(h => `<th>${escHTML(h)}</th>`).join('')}
             <th>結果</th>
         </tr></thead>
-        <tbody>`;
+        <tbody id="hist-body">${latest.map(e => historyRowHTML(e, extraHdr)).join('')}</tbody></table>`;
+    updateHistoryNote();
+}
 
-    for (const e of entries)
-    {
-        const t = e.time.toLocaleTimeString('zh-TW',
-            { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+/* 掃描成功時只在最上方加一列，不重畫整張表 */
+function addHistoryRow(entry)
+{
+    const body = document.getElementById('hist-body');
+    if (!body) { renderHistory(); return; }
+    body.insertAdjacentHTML('afterbegin', historyRowHTML(entry, extraHeaders()));
+    while (body.rows.length > HIST_MAX) body.deleteRow(-1);
+    updateHistoryNote();
+}
 
-        const extra = extraHdr
-            .map(h => `<td>${e.info ? (e.info[h] || '—') : '—'}</td>`)
-            .join('');
-
-        html += `<tr>
-            <td class="td-time">${t}</td>
-            <td class="td-code">${e.code}</td>
-            ${extra}
-            <td><span class="badge ok">✓ 正確</span></td>
-        </tr>`;
-    }
-
-    html += '</tbody></table>';
-    area.innerHTML = html;
+function updateHistoryNote()
+{
+    document.getElementById('hist-note').textContent = stats.ok > HIST_MAX
+        ? `畫面顯示最新 ${HIST_MAX} 筆，共 ${stats.ok} 筆；匯出時會包含全部記錄` : '';
 }
 
 /* ══════════════════════════════════════════════════
@@ -1300,8 +1433,8 @@ function dateStamp()
 
 function exportRows()
 {
-    // Chronological order (oldest first) reads better as a report than the newest-first log view
-    return matchedEntries().slice().reverse().map(e => [
+    // scanLog is already chronological (oldest first)
+    return matchedEntries().map(e => [
         e.time.toLocaleString('zh-TW'),
         ...csvHdr.map(h => (e.info && e.info[h] != null) ? e.info[h] : '')
     ]);
@@ -1368,12 +1501,10 @@ function exportExcel()
 function clearHistory()
 {
     if (scanLog.length && !confirm('確定要清空掃碼記錄（清單不受影響）？')) return;
-    scanLog = [];
-    stats   = { total: 0, ok: 0, miss: 0 };
-    matchedSet.clear();
+    resetLog();
     renderStats();
     renderHistory();
-    saveState();
+    if (rawRows.length) saveNewSession();
 }
 
 /* ══════════════════════════════════════════════════

@@ -1,5 +1,5 @@
 /* 離線快取。日後只要更新任何檔案，請把 VERSION 改掉（例如 v2），手機才會抓新版。 */
-const VERSION = 'v1';
+const VERSION = 'v2';
 const PREFIX  = 'asset-audit|' + self.registration.scope + '|';
 const CACHE   = PREFIX + VERSION;
 const FILES   = ['./', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
