@@ -230,6 +230,8 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
             letter-spacing: .05em; color: var(--text);
             transition: border-color .2s, background .2s;
         }
+        #scan-input { min-width: 0; }                      /* 窄螢幕時縮小輸入框，不把按鈕擠出畫面 */
+        .scan-row .btn { flex: none; }
         #scan-input:focus { border-color: var(--accent); background: #fff; }
         #scan-input::placeholder { color: #C4CAD4; font-size: 14px; letter-spacing: 0; }
 
@@ -384,6 +386,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
             <h1>核對盤查輔助工具 BServices 4.0</h1>
             <p>掃碼核對 · 即時查驗 · 支援掃碼機 &amp; 手機相機</p>
             <p id="offline-status" style="font-weight:700; margin-top:4px;">⏳ 正在準備離線使用，請保持連線…</p>
+            <button class="btn btn-blue btn-sm" id="top-action" style="display:none; margin-top:8px;"></button>
         </div>
     </div>
 
@@ -440,7 +443,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
             <div id="scanner-section">
                 <div class="scan-row">
                     <input type="text" id="scan-input"
-                           placeholder="請掃描條碼，或手動輸入後按 Enter…"
+                           placeholder="請掃描或輸入條碼"
                            autocomplete="off" autocorrect="off"
                            autocapitalize="off" spellcheck="false">
                     <button class="btn btn-red" onclick="clearInput()">✕&nbsp;清除</button>
@@ -645,7 +648,11 @@ function restoreState()
     try { data = readSaved(); } catch (e) { return false; }
     if (!data) return false;
 
-    const ok = confirm(
+    // 剛按下「更新」時直接接續進度，不必再問
+    let resume = false;
+    try { resume = !!sessionStorage.getItem('resumeAfterUpdate'); sessionStorage.removeItem('resumeAfterUpdate'); } catch (e) {}
+
+    const ok = resume || confirm(
         `偵測到上次未完成的盤點紀錄（清單 ${data.rawRows.length - 1} 筆、已掃描 ${data.log.length} 筆），要繼續上次的進度嗎？\n\n` +
         `按「確定」繼續上次進度，按「取消」清除並重新開始。`
     );
@@ -1520,19 +1527,78 @@ window.addEventListener('load', () =>
 /* ══════════════════════════════════════════════════
    離線啟動：把主程式存進手機，之後不需網路即可開啟
 ══════════════════════════════════════════════════ */
+function showTopAction(text, onClick)
+{
+    const btn = document.getElementById('top-action');
+    btn.textContent   = text;
+    btn.onclick       = onClick;
+    btn.style.display = '';
+}
+
+/* 新版下載完成後顯示按鈕，由使用者決定何時更新，盤點中不會被打斷 */
+function watchForUpdate(reg)
+{
+    const offer = () =>
+    {
+        if (!reg.waiting || !reg.active) return;
+        showTopAction('🔄 有新版本，點此更新', () =>
+        {
+            if (document.body.classList.contains('unsaved'))
+            {
+                alert('還有盤點記錄沒有存好，請先匯出再更新。');
+                return;
+            }
+            if (!reg.waiting) { location.reload(); return; }
+            navigator.serviceWorker.addEventListener('controllerchange', () =>
+            {
+                try { sessionStorage.setItem('resumeAfterUpdate', '1'); } catch (e) {}
+                location.reload();
+            }, { once: true });
+            reg.waiting.postMessage('SKIP_WAITING');
+        });
+    };
+    offer();
+    reg.addEventListener('updatefound', () =>
+    {
+        const sw = reg.installing;
+        if (sw) sw.addEventListener('statechange', () => { if (sw.state === 'installed') offer(); });
+    });
+    // 從背景切回來時也檢查一次；沒有網路就略過
+    document.addEventListener('visibilitychange', () =>
+    {
+        if (!document.hidden) reg.update().catch(() => {});
+    });
+}
+
 async function setupOffline()
 {
     const el  = document.getElementById('offline-status');
     const set = (text, color) => { el.textContent = text; el.style.color = color; };
 
-    if (!('serviceWorker' in navigator))
+    // LINE 內建瀏覽器的資料與 Safari／Chrome 不互通，請使用者改用一般瀏覽器
+    if (/\bLine\//i.test(navigator.userAgent))
+    {
+        set('⚠️ 請勿在 LINE 裡使用，請改用 Safari 或 Chrome 開啟', 'var(--red)');
+        showTopAction('🌐 用手機瀏覽器開啟', () =>
+        {
+            location.href = location.origin + location.pathname + '?openExternalBrowser=1';
+        });
+        return;
+    }
+    if (!window.isSecureContext)
     {
         set('⚠️ 這個開啟方式無法離線啟動，請用 HTTPS 網址開啟', 'var(--red)');
+        return;
+    }
+    if (!('serviceWorker' in navigator))
+    {
+        set('⚠️ 這個瀏覽器無法離線使用，請改用 Safari 或 Chrome 開啟', 'var(--red)');
         return;
     }
     try
     {
         const reg = await navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' });
+        watchForUpdate(reg);
         const sw  = reg.active || reg.waiting || reg.installing;
         if (!reg.active)
         {
